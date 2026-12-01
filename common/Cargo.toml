@@ -1,0 +1,8 @@
+[package]
+name = "wibeeq-common"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wibeeq-dsp = { path = "../dsp" }
+serde_json = "1"

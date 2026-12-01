@@ -1,0 +1,13 @@
+[package]
+name = "wibeeq-ui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wibeeq-dsp = { path = "../dsp" }
+wibeeq-common = { path = "../common" }
+eframe = "0.37"
+cpal = "0.18"
+rfd = "0.18"
+serde_json = "1"
+env_logger = "0.11"

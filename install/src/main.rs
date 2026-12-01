@@ -1,0 +1,717 @@
+//! WibeEQ installer: регистрация SFX APO на выбранном аудио-эндпоинте.
+//!
+//! Команды:
+//!   list                     — показать render-эндпоинты
+//!   install --endpoint GUID  — установить APO (нужны права администратора)
+//!   uninstall                — полный откат по журналу
+//!   status                   — что установлено
+//!
+//! Безопасность: все изменения пишутся в журнал %ProgramData%\WibeEQ\uninstall.json,
+//! uninstall восстанавливает прежнее состояние (включая удалённые значения реестра).
+//! Аудио-служба перезапускается только с флагом --restart-audio.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use winreg::enums::*;
+use winreg::RegKey;
+
+use wibeeq_common::{CLSID_STR, RENDER_KEY, SFX_PKEY_NAME};
+
+const FRIENDLY_NAME_PKEY: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
+const APP_DIR_NAME: &str = "WibeEQ";
+const DLL_NAME: &str = "wibeeq_apo.dll";
+const JOURNAL_NAME: &str = "uninstall.json";
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+struct FxBackup {
+    /// Полный путь ключа FxProperties.
+    key_path: String,
+    /// Ключ создан нами (тогда при откате удаляем целиком).
+    key_created: bool,
+    /// Прежнее значение SFX PKEY (None — значения не было).
+    old_value: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+struct Journal {
+    endpoint: String,
+    dll_path: String,
+    /// Каталоги, созданные нами (удаляются при откате, если пусты).
+    created_dirs: Vec<String>,
+    /// CLSID-ключ создан нами (иначе восстанавливаем старые значения).
+    com_key_created: bool,
+    com_old_server: Option<String>,
+    fx: Option<FxBackup>,
+    config_created: bool,
+    /// Прежнее значение DisableProtectedAudioDG (None = отсутствовало → удалить при откате).
+    #[serde(default)]
+    protected_dg_old: Option<u32>,
+    installed_unix: u64,
+}
+
+fn program_data() -> PathBuf {
+    PathBuf::from(std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into()))
+        .join(APP_DIR_NAME)
+}
+
+fn program_files_app_dir() -> PathBuf {
+    PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()))
+        .join(APP_DIR_NAME)
+}
+
+fn journal_path() -> PathBuf {
+    program_data().join(JOURNAL_NAME)
+}
+
+fn load_journal() -> Option<Journal> {
+    std::fs::read(journal_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn save_journal(j: &Journal) -> io::Result<()> {
+    std::fs::create_dir_all(program_data())?;
+    let tmp = journal_path().with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(j).unwrap())?;
+    std::fs::rename(&tmp, journal_path())
+}
+
+/// Приводит GUID к виду {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}; None если мусор.
+fn normalize_guid(input: &str) -> Option<String> {
+    let hex: String = input
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if hex.len() != 32 {
+        return None;
+    }
+    let (a, rest) = hex.split_at(8);
+    let (b, rest) = rest.split_at(4);
+    let (c, rest) = rest.split_at(4);
+    let (d, e) = rest.split_at(4);
+    Some(format!("{{{a}-{b}-{c}-{d}-{e}}}"))
+}
+
+fn find_dll(explicit: Option<&str>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidates = [
+        dir.join(DLL_NAME),
+        dir.join("../").join(DLL_NAME),
+        dir.join("../../target/release").join(DLL_NAME),
+        dir.join("../../target/debug").join(DLL_NAME),
+        dir.join("../../../target/release").join(DLL_NAME),
+        dir.join("../../../target/debug").join(DLL_NAME),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+struct Endpoint {
+    guid: String,
+    name: String,
+    state: u32,
+    sfx: Option<String>,
+}
+
+fn state_str(state: u32) -> &'static str {
+    match state & 0xF {
+        1 => "ACTIVE",
+        2 => "DISABLED",
+        4 => "NOTPRESENT",
+        8 => "UNPLUGGED",
+        _ => "UNKNOWN",
+    }
+}
+
+fn list_endpoints() -> io::Result<Vec<Endpoint>> {
+    let render = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(RENDER_KEY, KEY_READ)?;
+    let mut out = Vec::new();
+    for key in render.enum_keys() {
+        let Ok(guid) = key else { continue };
+        let Ok(ep) = render.open_subkey_with_flags(&guid, KEY_READ) else {
+            continue;
+        };
+        let state: u32 = ep.get_value("DeviceState").unwrap_or(0);
+        let name = ep
+            .open_subkey_with_flags("Properties", KEY_READ)
+            .and_then(|p| p.get_value::<String, _>(FRIENDLY_NAME_PKEY))
+            .unwrap_or_else(|_| "(имя недоступно)".into());
+        let sfx = ep
+            .open_subkey_with_flags("FxProperties", KEY_READ)
+            .and_then(|f| f.get_value::<String, _>(SFX_PKEY_NAME))
+            .ok();
+        out.push(Endpoint { guid, name, state, sfx });
+    }
+    out.sort_by(|a, b| a.state.cmp(&b.state).then(a.name.cmp(&b.name)));
+    Ok(out)
+}
+
+fn print_endpoints() {
+    match list_endpoints() {
+        Ok(eps) => {
+            for (i, e) in eps.iter().enumerate() {
+                println!(
+                    "[{i:>2}] {} {:<10} {}  SFX={}",
+                    e.guid,
+                    state_str(e.state),
+                    e.name,
+                    e.sfx.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        Err(err) => eprintln!("Не удалось прочитать эндпоинты: {err}"),
+    }
+}
+
+fn confirm(prompt: &str, assume_yes: bool) -> bool {
+    if assume_yes {
+        return true;
+    }
+    print!("{prompt} [y/N] ");
+    io::stdout().flush().ok();
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes" | "д" | "да"
+    )
+}
+
+fn restart_audio() {
+    println!("Перезапускаю службу AudioSrv (звук прервётся на пару секунд)...");
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", "Restart-Service audiosrv -Force"])
+        .status();
+    match status {
+        Ok(s) if s.success() => println!("AudioSrv перезапущена."),
+        _ => println!(
+            "Не удалось перезапустить AudioSrv автоматически.\n\
+             Выполните от имени администратора: Restart-Service audiosrv (или перезагрузите ПК)."
+        ),
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    eprintln!("ОШИБКА: {msg}");
+    eprintln!(
+        "Если изменения внесены частично — запустите `wibeeq-install uninstall` \
+         (журнал: {}), либо восстановите вручную.",
+        journal_path().display()
+    );
+    std::process::exit(1);
+}
+
+/// Эндпоинт по умолчанию (eRender/eMultimedia) через IMMDeviceEnumerator.
+fn default_render_endpoint() -> Option<String> {
+    use windows::Win32::Media::Audio::{eMultimedia, eRender, MMDeviceEnumerator, IMMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator = match CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("IMMDeviceEnumerator недоступен: {e}");
+                return None;
+            }
+        };
+        let device = match enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("GetDefaultAudioEndpoint: {e}");
+                return None;
+            }
+        };
+        let id = device.GetId().ok()?;
+        let s = id.to_string().ok();
+        CoTaskMemFree(Some(id.0 as *const std::ffi::c_void));
+        // id вида \?\SWD#MMDEVAPI#{0.0.0.00000000}.{<endpoint guid>}
+        let tail = s?.rsplit('.').next()?.to_owned();
+        normalize_guid(&tail)
+    }
+}
+
+/// Даёт группе Users (SID S-1-5-32-545) право изменения каталога конфига,
+/// чтобы UI без админ-прав мог писать config.json (сам APO/DLL остаётся только для админа).
+fn grant_users_modify(dir: &std::path::Path) {
+    let ok = std::process::Command::new("icacls")
+        .arg(dir.as_os_str())
+        .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/q"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        eprintln!(
+            "предупреждение: не удалось выдать Users право записи на {} —              UI не сможет менять системный конфиг без админ-прав",
+            dir.display()
+        );
+    }
+}
+
+fn install(endpoint_arg: &str, dll_arg: Option<&str>, dry_run: bool, yes: bool, restart: bool) {
+    let endpoint = if endpoint_arg.eq_ignore_ascii_case("default") {
+        match default_render_endpoint() {
+            Some(g) => g,
+            None => {
+                eprintln!("Не удалось определить эндпоинт по умолчанию. Выберите вручную: wibeeq-install list");
+                std::process::exit(2);
+            }
+        }
+    } else {
+        match normalize_guid(endpoint_arg) {
+            Some(g) => g,
+            None => {
+                eprintln!("Неверный GUID эндпоинта: {endpoint_arg}");
+                std::process::exit(2);
+            }
+        }
+    };
+    if load_journal().is_some() {
+        eprintln!(
+            "Установка уже выполнена (журнал {}). Сначала запустите uninstall.",
+            journal_path().display()
+        );
+        std::process::exit(2);
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let ep_path = format!(
+        "{RENDER_KEY}\\{}",
+        endpoint.as_str()
+    );
+    if hklm.open_subkey_with_flags(&ep_path, KEY_READ).is_err() {
+        eprintln!("Эндпоинт {endpoint} не найден в реестре. Список: wibeeq-install list");
+        std::process::exit(2);
+    }
+    let Some(src_dll) = find_dll(dll_arg) else {
+        eprintln!(
+            "wibeeq_apo.dll не найден (положите рядом с установщиком или укажите --dll PATH)"
+        );
+        std::process::exit(2);
+    };
+
+    let app_dir = program_files_app_dir();
+    let dst_dll = app_dir.join(DLL_NAME);
+    println!("План установки:");
+    println!("  эндпоинт : {endpoint}");
+    println!(
+        "  DLL      : {} -> {}",
+        src_dll.display(),
+        dst_dll.display()
+    );
+    println!("  реестр   : HKLM\\SOFTWARE\\Classes\\CLSID\\{CLSID_STR}");
+    println!("             HKLM\\{ep_path}\\FxProperties -> {SFX_PKEY_NAME} = {CLSID_STR}");
+    println!("  журнал   : {}", journal_path().display());
+    if dry_run {
+        println!("(--dry-run: изменений не вносим)");
+        return;
+    }
+    if !confirm("Установить WibeEQ APO на этот эндпоинт?", yes) {
+        println!("Отменено.");
+        return;
+    }
+
+    let mut journal = Journal {
+        endpoint: endpoint.clone(),
+        dll_path: dst_dll.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    journal.installed_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // 1. DLL
+    if !app_dir.exists() {
+        if let Err(e) = std::fs::create_dir_all(&app_dir) {
+            fail(&format!(
+                "не удалось создать {}: {e} (нужны права администратора)",
+                app_dir.display()
+            ));
+        }
+        journal.created_dirs.push(app_dir.to_string_lossy().into_owned());
+    }
+    if let Err(e) = std::fs::copy(&src_dll, &dst_dll) {
+        fail(&format!("не удалось скопировать DLL: {e}"));
+    }
+
+    // 2. COM-регистрация
+    let clsid_path = format!(r"SOFTWARE\Classes\CLSID\{CLSID_STR}");
+    let inproc_path = format!("{clsid_path}\\InprocServer32");
+    let (clsid_key, disp) = match hklm.create_subkey(&clsid_path) {
+        Ok(v) => v,
+        Err(e) => fail(&format!(
+            "не удалось создать ключ CLSID: {e} (нужны права администратора)"
+        )),
+    };
+    journal.com_key_created = disp == REG_CREATED_NEW_KEY;
+    if let Err(e) = clsid_key.set_value("", &"WibeEQ SFX APO") {
+        fail(&format!("CLSID: {e}"));
+    }
+    let (inproc, _) = match hklm.create_subkey(&inproc_path) {
+        Ok(v) => v,
+        Err(e) => fail(&format!("не удалось создать InprocServer32: {e}")),
+    };
+    if !journal.com_key_created {
+        journal.com_old_server = inproc.get_value::<String, _>("").ok();
+    }
+    if let Err(e) = inproc.set_value("", &dst_dll.to_string_lossy().into_owned()) {
+        fail(&format!("InprocServer32: {e}"));
+    }
+    if let Err(e) = inproc.set_value("ThreadingModel", &"Both") {
+        fail(&format!("ThreadingModel: {e}"));
+    }
+
+    // 3. FxProperties эндпоинта.
+    // Ключ принадлежит TrustedInstaller/SYSTEM и у админов есть только SetValue+ReadKey,
+    // поэтому открываем с минимальными правами (KEY_READ|KEY_SET_VALUE), а не KEY_WRITE
+    // (create_subkey/KEY_WRITE запрашивают CreateSubKey → отказ доступа даже от админа).
+    let fx_path = format!("{ep_path}\\FxProperties");
+    let (fx_key, key_created) =
+        match hklm.open_subkey_with_flags(&fx_path, KEY_READ | KEY_SET_VALUE) {
+            Ok(k) => (k, false),
+            Err(_) => match hklm.create_subkey(&fx_path) {
+                Ok((k, disp)) => (k, disp == REG_CREATED_NEW_KEY),
+                Err(e) => fail(&format!(
+                    "не удалось открыть/создать FxProperties (нужны права администратора): {e}"
+                )),
+            },
+        };
+    // Если старое значение — наш же CLSID (переустановка), считаем что SFX не было,
+    // чтобы откат удалил значение, а не «восстановил» несуществующий CLSID.
+    let old = fx_key
+        .get_value::<String, _>(SFX_PKEY_NAME)
+        .ok()
+        .filter(|v| !v.eq_ignore_ascii_case(CLSID_STR));
+    if let Err(e) = fx_key.set_value(SFX_PKEY_NAME, &CLSID_STR) {
+        fail(&format!("не удалось записать SFX CLSID в FxProperties: {e}"));
+    }
+    journal.fx = Some(FxBackup {
+        key_path: fx_path,
+        key_created,
+        old_value: old,
+    });
+
+    // 3b. audiodg — защищённый процесс (PPL) и не грузит неподписанную DLL.
+    // Отключаем защиту аудио-процесса; вступает в силу только после ПЕРЕЗАГРУЗКИ Windows.
+    let audio_key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Audio";
+    match hklm.create_subkey(audio_key) {
+        Ok((ak, _)) => {
+            journal.protected_dg_old = ak.get_value::<u32, _>("DisableProtectedAudioDG").ok();
+            if let Err(e) = ak.set_value("DisableProtectedAudioDG", &1u32) {
+                eprintln!("предупреждение: не удалось установить DisableProtectedAudioDG=1: {e}");
+            }
+        }
+        Err(e) => eprintln!("предупреждение: ключ Audio недоступен: {e}"),
+    }
+
+    // 4. Конфиг по умолчанию (unity — безопасно) + права Users на каталог конфига
+    if !wibeeq_common::config_path().exists() {
+        if let Err(e) = wibeeq_common::ensure_config_dir() {
+            eprintln!("предупреждение: не удалось создать каталог конфига: {e}");
+        } else {
+            if let Some(parent) = wibeeq_common::config_path().parent() {
+                grant_users_modify(parent);
+            }
+            match wibeeq_common::save_preset(&wibeeq_dsp::Preset::default()) {
+                Ok(()) => journal.config_created = true,
+                Err(e) => eprintln!("предупреждение: не удалось записать конфиг: {e}"),
+            }
+        }
+    }
+
+    if let Err(e) = save_journal(&journal) {
+        fail(&format!(
+            "установка выполнена, но журнал не сохранён ({e}) — запомните изменения вручную!"
+        ));
+    }
+
+    println!(
+        "Установка завершена.\n\
+         ВАЖНО: для загрузки APO нужна ПЕРЕЗАГРУЗКА Windows — только после неё audiodg\n\
+         запускается без защиты (PPL) и подхватывает неподписанный wibeeq_apo.dll.\n\
+         Проверка после перезагрузки: проиграть звук, затем должен появиться файл\n\
+         C:\\ProgramData\\WibeEQ\\apo_loaded.txt (маркер загрузки APO)."
+    );
+    if restart {
+        restart_audio();
+    } else {
+        println!(
+            "Для применения перезапустите аудио-службу от имени администратора:\n  \
+             Restart-Service audiosrv\n(или перезагрузите компьютер). \
+             Полный откат: wibeeq-install uninstall"
+        );
+    }
+}
+
+fn uninstall(dry_run: bool, yes: bool, restart: bool) {
+    let Some(journal) = load_journal() else {
+        eprintln!(
+            "Журнал установки не найден ({}). Откатывать нечего.",
+            journal_path().display()
+        );
+        std::process::exit(2);
+    };
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    println!("План отката:");
+    println!("  эндпоинт : {}", journal.endpoint);
+    if let Some(fx) = &journal.fx {
+        println!(
+            "  FxProperties: {}",
+            match &fx.old_value {
+                Some(v) => format!("восстановить {v}"),
+                None => "удалить значение SFX".into(),
+            }
+        );
+    }
+    println!("  COM-ключ : HKLM\\SOFTWARE\\Classes\\CLSID\\{CLSID_STR} — удалить");
+    println!("  DLL      : {} — удалить", journal.dll_path);
+    if dry_run {
+        println!("(--dry-run: изменений не вносим)");
+        return;
+    }
+    if !confirm("Выполнить полный откат WibeEQ APO?", yes) {
+        println!("Отменено.");
+        return;
+    }
+
+    let mut errors = Vec::new();
+
+    // 1. FxProperties — открываем с минимальными правами (см. install).
+    if let Some(fx) = &journal.fx {
+        match hklm.open_subkey_with_flags(&fx.key_path, KEY_READ | KEY_SET_VALUE) {
+            Ok(key) => {
+                let r = match &fx.old_value {
+                    Some(v) => key.set_value(SFX_PKEY_NAME, v),
+                    None => key.delete_value(SFX_PKEY_NAME),
+                };
+                if let Err(e) = r {
+                    errors.push(format!("FxProperties: {e}"));
+                }
+                if fx.key_created
+                    && let Some((parent, name)) = fx.key_path.rsplit_once('\\')
+                    && let Ok(pk) = hklm.open_subkey_with_flags(parent, KEY_WRITE)
+                {
+                    let _ = pk.delete_subkey_all(name);
+                }
+            }
+            Err(e) => errors.push(format!("FxProperties недоступен: {e}")),
+        }
+    }
+
+    // 2. COM-ключ
+    let classes = hklm.open_subkey_with_flags(r"SOFTWARE\Classes\CLSID", KEY_WRITE);
+    match classes {
+        Ok(classes) => {
+            if journal.com_key_created {
+                if let Err(e) = classes.delete_subkey_all(CLSID_STR) {
+                    errors.push(format!("удаление CLSID: {e}"));
+                }
+            } else if let Some(old) = &journal.com_old_server
+                && let Ok(inproc) =
+                    classes.open_subkey_with_flags(format!("{CLSID_STR}\\InprocServer32"), KEY_WRITE)
+            {
+                let _ = inproc.set_value("", old);
+            }
+        }
+        Err(e) => errors.push(format!(
+            "нет доступа к SOFTWARE\\Classes\\CLSID: {e}"
+        )),
+    }
+
+    // 3. DLL и каталоги
+    if let Err(e) = std::fs::remove_file(&journal.dll_path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        errors.push(format!("удаление DLL: {e}"));
+    }
+    for dir in journal.created_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    // 4. Конфиг, созданный нами
+    if journal.config_created {
+        let _ = std::fs::remove_file(wibeeq_common::config_path());
+    }
+
+    // 4b. Восстановить защиту audiodg (DisableProtectedAudioDG)
+    match hklm.open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Audio", KEY_WRITE)
+    {
+        Ok(ak) => match journal.protected_dg_old {
+            Some(v) => {
+                let _ = ak.set_value("DisableProtectedAudioDG", &v);
+            }
+            None => {
+                let _ = ak.delete_value("DisableProtectedAudioDG");
+            }
+        },
+        Err(e) => errors.push(format!("ключ Audio: {e}")),
+    }
+
+    // 5. Журнал
+    let _ = std::fs::remove_file(journal_path());
+    let _ = std::fs::remove_dir(program_data());
+
+    if errors.is_empty() {
+        println!("Откат завершён.");
+    } else {
+        eprintln!("Откат завершён с ошибками (нужны права администратора?):");
+        for e in &errors {
+            eprintln!("  - {e}");
+        }
+    }
+    if restart {
+        restart_audio();
+    } else {
+        println!(
+            "Для применения перезапустите аудио-службу: Restart-Service audiosrv (администратор)."
+        );
+    }
+}
+
+fn status() {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let registered = hklm
+        .open_subkey_with_flags(format!(r"SOFTWARE\Classes\CLSID\{CLSID_STR}\InprocServer32"), KEY_READ)
+        .and_then(|k| k.get_value::<String, _>(""))
+        .ok();
+    println!(
+        "COM-регистрация: {}",
+        match &registered {
+            Some(p) => format!("есть, DLL = {p}"),
+            None => "нет".into(),
+        }
+    );
+    match load_journal() {
+        Some(j) => {
+            println!(
+                "Журнал: эндпоинт {} (unix {}), DLL {}",
+                j.endpoint, j.installed_unix, j.dll_path
+            );
+            if let Some(fx) = &j.fx {
+                println!(
+                    "  Fx: {} (создан нами: {}, старое значение: {:?})",
+                    fx.key_path, fx.key_created, fx.old_value
+                );
+            }
+        }
+        None => println!("Журнал установки: отсутствует"),
+    }
+    println!("Конфиг: {}", wibeeq_common::config_path().display());
+    if let Ok(eps) = list_endpoints() {
+        for e in eps.iter().filter(|e| e.sfx.as_deref() == Some(CLSID_STR)) {
+            println!("Эндпоинт с WibeEQ SFX: {} ({})", e.name, e.guid);
+        }
+    }
+}
+
+fn usage() {
+    println!(
+        "WibeEQ installer\n\n\
+         Использование:\n  \
+         wibeeq-install list\n  \
+         wibeeq-install install --endpoint <GUID> [--dll <path>] [--dry-run] [--yes] [--restart-audio]\n  \
+         wibeeq-install uninstall [--dry-run] [--yes] [--restart-audio]\n  \
+         wibeeq-install status\n\n\
+         Права: install/uninstall требуют запуска от имени администратора."
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("help");
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let opt = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+
+    match cmd {
+        "list" => {
+            println!("Render-эндпоинты:");
+            print_endpoints();
+        }
+        "status" => status(),
+        "install" => {
+            let Some(ep) = opt("--endpoint") else {
+                eprintln!("Нужен --endpoint <GUID> (см. `wibeeq-install list`)");
+                std::process::exit(2);
+            };
+            install(
+                &ep,
+                opt("--dll").as_deref(),
+                flag("--dry-run"),
+                flag("--yes"),
+                flag("--restart-audio"),
+            );
+        }
+        "uninstall" => uninstall(flag("--dry-run"), flag("--yes"), flag("--restart-audio")),
+        _ => {
+            usage();
+            println!();
+            print_endpoints();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_guid_forms() {
+        let g = normalize_guid("{8b5a7c3d-2f6e-4a91-b0d4-6e2f8a5c1d77}").unwrap();
+        assert_eq!(g, "{8B5A7C3D-2F6E-4A91-B0D4-6E2F8A5C1D77}");
+        assert_eq!(normalize_guid("8b5a7c3d2f6e4a91b0d46e2f8a5c1d77").unwrap(), g);
+        assert!(normalize_guid("not-a-guid").is_none());
+        assert!(normalize_guid("{8B5A7C3D}").is_none());
+    }
+
+    #[test]
+    fn journal_roundtrip() {
+        let j = Journal {
+            endpoint: "{X}".into(),
+            dll_path: r"C:\Program Files\WibeEQ\wibeeq_apo.dll".into(),
+            created_dirs: vec![r"C:\Program Files\WibeEQ".into()],
+            com_key_created: true,
+            com_old_server: None,
+            fx: Some(FxBackup {
+                key_path: "A\\B".into(),
+                key_created: false,
+                old_value: Some("{old-clsid}".into()),
+            }),
+            config_created: true,
+            protected_dg_old: None,
+            installed_unix: 123456,
+        };
+        let s = serde_json::to_string(&j).unwrap();
+        assert_eq!(serde_json::from_str::<Journal>(&s).unwrap(), j);
+    }
+
+    #[test]
+    fn clsid_matches_apo_crate() {
+        let g = wibeeq_apo::CLSID_WIBEEQ_SFX;
+        let from_apo = format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            g.data1, g.data2, g.data3,
+            g.data4[0], g.data4[1], g.data4[2], g.data4[3],
+            g.data4[4], g.data4[5], g.data4[6], g.data4[7]
+        );
+        assert_eq!(
+            from_apo.to_ascii_uppercase(),
+            CLSID_STR.to_ascii_uppercase(),
+            "CLSID_STR в common должен совпадать с CLSID в apo"
+        );
+    }
+}

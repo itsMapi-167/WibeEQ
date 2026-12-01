@@ -141,7 +141,9 @@ struct Inner {
 #[implement(
     IAudioProcessingObject,
     IAudioProcessingObjectConfiguration,
-    IAudioProcessingObjectRT
+    IAudioProcessingObjectRT,
+    IAudioSystemEffects,
+    IAudioSystemEffects2
 )]
 pub struct WibeEqApo {
     slot: Arc<ParamSlot>,
@@ -183,7 +185,7 @@ impl Drop for WibeEqApo {
     }
 }
 
-fn write_load_marker() {
+fn write_marker(name: &str, extra: &str) {
     let cfg = wibeeq_common::config_path();
     let Some(dir) = cfg.parent() else {
         return;
@@ -193,14 +195,23 @@ fn write_load_marker() {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let _ = std::fs::write(
-        dir.join("apo_loaded.txt"),
-        format!("pid={} unix={}\n", std::process::id(), unix),
+        dir.join(name),
+        format!("pid={} unix={} {extra}\n", std::process::id(), unix),
     );
+}
+
+fn write_load_marker() {
+    write_marker("apo_loaded.txt", "");
 }
 
 fn monitor_loop(slot: Arc<ParamSlot>) {
     let event = ReloadEvent::open();
-    let mut last_sig = None;
+    // Первичная загрузка обязательна: иначе стартовый sig (None при недоступном
+    // файле) совпадает с last_sig и конфиг не читается до первого изменения.
+    slot.write(ParamSet::from_preset(&load_preset()));
+    let mut last_sig = std::fs::metadata(wibeeq_common::config_path())
+        .ok()
+        .map(|m| (m.len(), m.modified().ok()));
     loop {
         match &event {
             Some(ev) => {
@@ -351,6 +362,32 @@ impl IAudioProcessingObjectConfiguration_Impl for WibeEqApo_Impl {
     }
 }
 
+impl IAudioSystemEffects_Impl for WibeEqApo_Impl {}
+
+impl IAudioSystemEffects2_Impl for WibeEqApo_Impl {
+    fn GetEffectsList(
+        &self,
+        ppeffectsids: *mut *mut GUID,
+        pnumeffects: *mut u32,
+        _eventhandle: windows::Win32::Foundation::HANDLE,
+    ) -> windows_core::Result<()> {
+        if ppeffectsids.is_null() || pnumeffects.is_null() {
+            return Err(windows_core::Error::new(E_POINTER, "null out"));
+        }
+        let size = size_of::<GUID>();
+        let mem = unsafe { CoTaskMemAlloc(size) } as *mut GUID;
+        if mem.is_null() {
+            return Err(windows_core::Error::new(E_OUTOFMEMORY, "CoTaskMemAlloc"));
+        }
+        unsafe {
+            *mem = CLSID_WIBEEQ_SFX;
+            *ppeffectsids = mem;
+            *pnumeffects = 1;
+        }
+        Ok(())
+    }
+}
+
 impl IAudioProcessingObjectRT_Impl for WibeEqApo_Impl {
     fn APOProcess(
         &self,
@@ -410,8 +447,14 @@ impl IClassFactory_Impl for Factory_Impl {
                 return Err(windows_core::Error::new(E_POINTER, "null out"));
             }
             *ppv = core::ptr::null_mut();
+            // ВАЖНО: audiodg создаёт SFX-APO агрегированным (pUnkOuter != null,
+            // riid = IUnknown). Полноценная агрегация (non-delegating IUnknown +
+            // делегирование AddRef/Release/QI внешнему объекту) пока не реализована;
+            // наивный возврат внутреннего IUnknown роняет audiodg (0xc0000005).
+            // До её реализации отклоняем агрегацию — объект не создаётся, но и не
+            // попадает в аудио-граф, поэтому audiodg остаётся стабилен.
             if outer.as_ref().is_some() {
-                return Err(windows_core::Error::new(CLASS_E_NOAGGREGATION, "no aggregation"));
+                return Err(windows_core::Error::new(CLASS_E_NOAGGREGATION, "aggregation not supported yet"));
             }
             let obj = WibeEqApo::new().into_object();
             let wanted = *riid;

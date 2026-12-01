@@ -48,6 +48,9 @@ struct Journal {
     /// Прежнее значение DisableProtectedAudioDG (None = отсутствовало → удалить при откате).
     #[serde(default)]
     protected_dg_old: Option<u32>,
+    /// Ключ AudioEngine\AudioProcessingObjects\{CLSID} создан нами (удаляется при откате).
+    #[serde(default)]
+    apo_engine_key_created: bool,
     installed_unix: u64,
 }
 
@@ -239,12 +242,18 @@ fn default_render_endpoint() -> Option<String> {
     }
 }
 
-/// Даёт группе Users (SID S-1-5-32-545) право изменения каталога конфига,
-/// чтобы UI без админ-прав мог писать config.json (сам APO/DLL остаётся только для админа).
+/// Даёт группе Users (SID S-1-5-32-545) и LOCAL SERVICE (SID S-1-5-19, под ним
+/// работает audiodg) право изменения каталога конфига: UI без админ-прав пишет
+/// config.json, а APO внутри audiodg читает его и пишет маркер apo_loaded.txt.
 fn grant_users_modify(dir: &std::path::Path) {
     let ok = std::process::Command::new("icacls")
         .arg(dir.as_os_str())
-        .args(["/grant", "*S-1-5-32-545:(OI)(CI)M", "/q"])
+        .args([
+            "/grant",
+            "*S-1-5-32-545:(OI)(CI)M",
+            "*S-1-5-19:(OI)(CI)M",
+            "/q",
+        ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -252,7 +261,9 @@ fn grant_users_modify(dir: &std::path::Path) {
         .unwrap_or(false);
     if !ok {
         eprintln!(
-            "предупреждение: не удалось выдать Users право записи на {} —              UI не сможет менять системный конфиг без админ-прав",
+            "предупреждение: не удалось выдать права на {} — \
+             UI не сможет менять системный конфиг без админ-прав, \
+             а audiodg не сможет читать конфиг и писать маркер",
             dir.display()
         );
     }
@@ -309,6 +320,7 @@ fn install(endpoint_arg: &str, dll_arg: Option<&str>, dry_run: bool, yes: bool, 
         dst_dll.display()
     );
     println!("  реестр   : HKLM\\SOFTWARE\\Classes\\CLSID\\{CLSID_STR}");
+    println!("             HKLM\\SOFTWARE\\Classes\\AudioEngine\\AudioProcessingObjects\\{CLSID_STR}");
     println!("             HKLM\\{ep_path}\\FxProperties -> {SFX_PKEY_NAME} = {CLSID_STR}");
     println!("  журнал   : {}", journal_path().display());
     if dry_run {
@@ -371,6 +383,40 @@ fn install(endpoint_arg: &str, dll_arg: Option<&str>, dry_run: bool, yes: bool, 
         fail(&format!("ThreadingModel: {e}"));
     }
 
+    // 2b. Регистрация APO для аудио-движка. Без ключа
+    // AudioEngine\AudioProcessingObjects\{CLSID} audiodg не загружает эффект,
+    // даже если SFX CLSID прописан в FxProperties эндпоинта (проверено:
+    // вендорные APO все имеют этот ключ). Значения зеркалят APO_REG_PROPERTIES.
+    let engine_path =
+        format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_STR}");
+    match hklm.create_subkey(&engine_path) {
+        Ok((ek, disp)) => {
+            journal.apo_engine_key_created = disp == REG_CREATED_NEW_KEY;
+            const IID_IAUDIO_PROCESSING_OBJECT: &str =
+                "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}";
+            // APO_FLAG_DEFAULT = INPLACE|SPF_MATCH|FPS_MATCH|BYPASS = 14
+            let r = ek
+                .set_value("FriendlyName", &"WibeEQ SFX")
+                .and(ek.set_value("Copyright", &"WibeEQ project"))
+                .and(ek.set_value("MajorVersion", &1u32))
+                .and(ek.set_value("MinorVersion", &0u32))
+                .and(ek.set_value("Flags", &14u32))
+                .and(ek.set_value("MinInputConnections", &1u32))
+                .and(ek.set_value("MaxInputConnections", &1u32))
+                .and(ek.set_value("MinOutputConnections", &1u32))
+                .and(ek.set_value("MaxOutputConnections", &1u32))
+                .and(ek.set_value("MaxInstances", &u32::MAX))
+                .and(ek.set_value("NumAPOInterfaces", &1u32))
+                .and(ek.set_value("APOInterface0", &IID_IAUDIO_PROCESSING_OBJECT));
+            if let Err(e) = r {
+                fail(&format!("AudioEngine\\AudioProcessingObjects: {e}"));
+            }
+        }
+        Err(e) => fail(&format!(
+            "не удалось создать ключ AudioEngine\\AudioProcessingObjects (нужны права администратора): {e}"
+        )),
+    }
+
     // 3. FxProperties эндпоинта.
     // Ключ принадлежит TrustedInstaller/SYSTEM и у админов есть только SetValue+ReadKey,
     // поэтому открываем с минимальными правами (KEY_READ|KEY_SET_VALUE), а не KEY_WRITE
@@ -414,19 +460,22 @@ fn install(endpoint_arg: &str, dll_arg: Option<&str>, dry_run: bool, yes: bool, 
         Err(e) => eprintln!("предупреждение: ключ Audio недоступен: {e}"),
     }
 
-    // 4. Конфиг по умолчанию (unity — безопасно) + права Users на каталог конфига
-    if !wibeeq_common::config_path().exists() {
-        if let Err(e) = wibeeq_common::ensure_config_dir() {
-            eprintln!("предупреждение: не удалось создать каталог конфига: {e}");
-        } else {
+    // 4. Конфиг по умолчанию (unity — безопасно) + права на каталог конфига:
+    // Users (UI без админ-прав) и LOCAL SERVICE (audiodg читает конфиг и пишет маркер).
+    // Права выдаём всегда, даже если конфиг уже есть (переустановка/старая версия).
+    match wibeeq_common::ensure_config_dir() {
+        Ok(()) => {
             if let Some(parent) = wibeeq_common::config_path().parent() {
                 grant_users_modify(parent);
             }
-            match wibeeq_common::save_preset(&wibeeq_dsp::Preset::default()) {
-                Ok(()) => journal.config_created = true,
-                Err(e) => eprintln!("предупреждение: не удалось записать конфиг: {e}"),
+            if !wibeeq_common::config_path().exists() {
+                match wibeeq_common::save_preset(&wibeeq_dsp::Preset::default()) {
+                    Ok(()) => journal.config_created = true,
+                    Err(e) => eprintln!("предупреждение: не удалось записать конфиг: {e}"),
+                }
             }
         }
+        Err(e) => eprintln!("предупреждение: не удалось создать каталог конфига: {e}"),
     }
 
     if let Err(e) = save_journal(&journal) {
@@ -526,6 +575,17 @@ fn uninstall(dry_run: bool, yes: bool, restart: bool) {
         Err(e) => errors.push(format!(
             "нет доступа к SOFTWARE\\Classes\\CLSID: {e}"
         )),
+    }
+
+    // 2b. Ключ AudioEngine\AudioProcessingObjects
+    if journal.apo_engine_key_created
+        && let Ok(eng) = hklm.open_subkey_with_flags(
+            r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects",
+            KEY_WRITE,
+        )
+        && let Err(e) = eng.delete_subkey_all(CLSID_STR)
+    {
+        errors.push(format!("удаление AudioProcessingObjects: {e}"));
     }
 
     // 3. DLL и каталоги
@@ -759,6 +819,7 @@ mod tests {
             }),
             config_created: true,
             protected_dg_old: None,
+            apo_engine_key_created: false,
             installed_unix: 123456,
         };
         let s = serde_json::to_string(&j).unwrap();

@@ -130,6 +130,43 @@ pub fn save_preset(preset: &Preset) -> std::io::Result<()> {
     std::fs::rename(&tmp, &path)
 }
 
+/// Состояние GUI для автосохранения (%APPDATA%\WibeEQ\session.json).
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SessionState {
+    #[serde(default)]
+    pub preset: Preset,
+    #[serde(default)]
+    pub bypass: bool,
+    #[serde(default)]
+    pub sys_eq: bool,
+}
+
+pub fn session_path() -> PathBuf {
+    if let Ok(p) = std::env::var("WIBEEQ_SESSION") {
+        return PathBuf::from(p);
+    }
+    let root = std::env::var("APPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into());
+    PathBuf::from(root).join("WibeEQ").join("session.json")
+}
+
+pub fn save_session(state: &SessionState) -> std::io::Result<()> {
+    let path = session_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
+    std::fs::rename(&tmp, &path)
+}
+
+pub fn load_session() -> Option<SessionState> {
+    std::fs::read_to_string(session_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+}
+
 mod win {
     pub type Handle = *mut std::ffi::c_void;
     unsafe extern "system" {

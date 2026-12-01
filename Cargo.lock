@@ -4234,6 +4234,7 @@ dependencies = [
 name = "wibeeq-common"
 version = "0.1.1"
 dependencies = [
+ "serde",
  "serde_json",
  "wibeeq-dsp",
 ]

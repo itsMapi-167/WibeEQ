@@ -26,6 +26,12 @@ struct WibeEqApp {
     last_params: Option<(f64, bool, Vec<FilterParams>)>,
     last_conv_enabled: Option<bool>,
     last_tone: Option<(ToneMode, f64)>,
+    undo: Vec<(Preset, bool)>,
+    redo: Vec<(Preset, bool)>,
+    prev_state: (Preset, bool),
+    last_change: f64,
+    last_saved: (Preset, bool, bool),
+    last_save_time: f64,
 }
 
 impl WibeEqApp {
@@ -34,12 +40,13 @@ impl WibeEqApp {
             Ok(e) => (Some(e), None),
             Err(s) => (None, Some(s)),
         };
-        Self {
-            preset: Preset::default(),
+        let session = wibeeq_common::load_session().unwrap_or_default();
+        let mut app = Self {
+            preset: session.preset,
             selected: None,
             engine,
             engine_err,
-            bypass: false,
+            bypass: session.bypass,
             tone_on: false,
             tone_sweep: false,
             tone_freq: 1000.0,
@@ -50,12 +57,115 @@ impl WibeEqApp {
             file_name: String::new(),
             ir_name: String::new(),
             status: String::new(),
-            sys_eq: false,
+            sys_eq: session.sys_eq,
             last_sys: None,
             last_params: None,
             last_conv_enabled: None,
             last_tone: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            prev_state: (Preset::default(), false),
+            last_change: -1.0,
+            last_saved: (Preset::default(), false, false),
+            last_save_time: 0.0,
+        };
+        app.prev_state = (app.preset.clone(), app.bypass);
+        app.last_saved = (app.preset.clone(), app.bypass, app.sys_eq);
+        app.restore_ir();
+        app
+    }
+
+    /// Восстанавливает convolution-IR из автосохранения (если файл доступен).
+    fn restore_ir(&mut self) {
+        if !self.preset.ir_enabled {
+            return;
         }
+        let Some(path) = self.preset.ir_path.clone() else {
+            self.preset.ir_enabled = false;
+            return;
+        };
+        match read_wav(std::path::Path::new(&path)) {
+            Ok(w) => {
+                let (l, r) = w.deinterleaved();
+                if let Some(e) = &self.engine {
+                    e.send(Command::Convolution(Some((l, r, w.sample_rate))));
+                }
+                self.ir_name = std::path::Path::new(&path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            Err(_) => {
+                self.preset.ir_enabled = false;
+                self.preset.ir_path = None;
+            }
+        }
+    }
+
+    fn save_session(&self) {
+        let s = wibeeq_common::SessionState {
+            preset: self.preset.clone(),
+            bypass: self.bypass,
+            sys_eq: self.sys_eq,
+        };
+        let _ = wibeeq_common::save_session(&s);
+    }
+
+    /// Дебаунс-автосохранение: не чаще раза в 2 с и только при изменениях.
+    fn autosave(&mut self, now: f64) {
+        let cur = (self.preset.clone(), self.bypass, self.sys_eq);
+        if cur != self.last_saved && now - self.last_save_time > 2.0 {
+            self.save_session();
+            self.last_saved = cur;
+            self.last_save_time = now;
+        }
+    }
+
+    /// Кадры одного жеста (drag <0.5 с) сливаются в один шаг undo.
+    fn track_history(&mut self, now: f64) {
+        let cur = (self.preset.clone(), self.bypass);
+        if cur == self.prev_state {
+            return;
+        }
+        if now - self.last_change > 0.5 {
+            self.undo.push(self.prev_state.clone());
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+        }
+        self.last_change = now;
+        self.prev_state = cur;
+    }
+
+    fn apply_undo(&mut self) {
+        let Some(s) = self.undo.pop() else {
+            self.status = "Undo: история пуста".into();
+            return;
+        };
+        self.redo.push((self.preset.clone(), self.bypass));
+        self.preset = s.0;
+        self.bypass = s.1;
+        self.prev_state = (self.preset.clone(), self.bypass);
+        self.last_change = -1.0;
+        self.selected = None;
+        self.last_sys = None;
+        self.status = format!("Undo (осталось шагов: {})", self.undo.len());
+    }
+
+    fn apply_redo(&mut self) {
+        let Some(s) = self.redo.pop() else {
+            self.status = "Redo: история пуста".into();
+            return;
+        };
+        self.undo.push((self.preset.clone(), self.bypass));
+        self.preset = s.0;
+        self.bypass = s.1;
+        self.prev_state = (self.preset.clone(), self.bypass);
+        self.last_change = -1.0;
+        self.selected = None;
+        self.last_sys = None;
+        self.status = format!("Redo (осталось шагов: {})", self.redo.len());
     }
 
     fn sys_sync(&mut self) {
@@ -343,7 +453,12 @@ impl WibeEqApp {
                     self.export_text(false);
                 }
                 ui.separator();
-                ui.add(egui::Slider::new(&mut self.preset.preamp_db, -20.0..=20.0).text("Preamp dB"));
+                let preamp_resp = ui
+                    .add(egui::Slider::new(&mut self.preset.preamp_db, -20.0..=20.0).text("Preamp dB"))
+                    .on_hover_text("Двойной щелчок — сброс в 0 дБ");
+                if preamp_resp.double_clicked() {
+                    self.preset.preamp_db = 0.0;
+                }
                 ui.selectable_value(&mut self.bypass, false, "EQ ON");
                 ui.selectable_value(&mut self.bypass, true, "BYPASS");
                 ui.separator();
@@ -477,8 +592,27 @@ impl WibeEqApp {
     }
 }
 
+impl Drop for WibeEqApp {
+    fn drop(&mut self) {
+        self.save_session();
+    }
+}
+
 impl eframe::App for WibeEqApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        let now = ctx.input(|i| i.time);
+        if ctx.input(|i| i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z)) {
+            self.apply_undo();
+        } else if ctx.input(|i| {
+            i.modifiers.ctrl
+                && (i.key_pressed(egui::Key::Y) || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
+        }) {
+            self.apply_redo();
+        }
+        self.track_history(now);
+        self.autosave(now);
+
         self.top_panel(root);
         self.bands_panel(root);
 
@@ -504,6 +638,12 @@ impl eframe::App for WibeEqApp {
                 } else {
                     ui.label(egui::RichText::new(format!("Output: {info}")).weak());
                 }
+                ui.label(
+                    egui::RichText::new(
+                        "Прослушивание: Open WAV / Play tone (звук идёт через текущие настройки; BYPASS — сравнение) | Ctrl+Z — отмена",
+                    )
+                    .weak(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(&self.status).weak());
                 });

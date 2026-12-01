@@ -91,6 +91,15 @@ cd D:\Qoder\WibeCode\wibeeq
 cargo build --release -p wibeeq-apo -p wibeeq-install -p wibeeq-ui
 ```
 
+Для автозапроса UAC при двойном клике в `wibeeq-install.exe` вшивается манифест
+`requireAdministrator` (rustc по умолчанию вшивает `asInvoker`, поэтому заменяем пост-фактум
+через `mt.exe` из Windows SDK):
+
+```bat
+"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\mt.exe" -nologo ^
+  -manifest install\installer.manifest -outputresource:target\release\wibeeq-install.exe;#1
+```
+
 Артефакты:
 - `target\release\wibeeq_apo.dll` — APO-модуль.
 - `target\release\wibeeq-install.exe` — установщик.
@@ -107,11 +116,27 @@ cargo clippy --workspace --all-targets
 
 ## 3. Установка
 
+### Способ 1 — в один клик (рекомендуется)
+
+1. Скачайте `WibeEQ-v0.1.1-windows-x64.zip` из релиза и распакуйте в любую папку
+   (`wibeeq-install.exe` и `wibeeq_apo.dll` должны лежать рядом).
+2. **Двойной клик по `wibeeq-install.exe`** — Windows сама запросит права администратора (UAC),
+   в exe встроен манифест `requireAdministrator`.
+3. В меню выберите **[1] Установить на устройство по умолчанию**.
+4. На вопрос о перезагрузке ответьте «да» (перезагрузка активирует системный EQ) — будет
+   запланирована через 15 секунд, отмена: `shutdown /a`.
+
+Всё: копирование DLL, COM-регистрация, SFX-значение, `DisableProtectedAudioDG=1`, конфиг,
+журнал отката и перезапуск аудио выполняются автоматически.
+
+### Способ 2 — из командной строки
+
 Установщик сам находит устройство воспроизведения **по умолчанию** через COM
 (`IMMDeviceEnumerator`), копирует DLL в `C:\Program Files\WibeEQ\`, регистрирует COM-CLSID
-`{8B5A7C3D-2F6E-4A91-B0D4-6E2F8A5C1D77}` и прописывает его как SFX-эффект эндпоинта
-(значение `{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5` в `...\MMDevices\Audio\Render\{GUID}\FxProperties`).
-Все изменения пишутся в журнал отката `C:\ProgramData\WibeEQ\uninstall.json`.
+`{8B5A7C3D-2F6E-4A91-B0D4-6E2F8A5C1D77}`, прописывает его как SFX-эффект эндпоинта
+(значение `{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5` в `...\MMDevices\Audio\Render\{GUID}\FxProperties`),
+ставит `DisableProtectedAudioDG=1` и пишет все изменения в журнал отката
+`C:\ProgramData\WibeEQ\uninstall.json`.
 
 Запустите **от имени администратора**:
 

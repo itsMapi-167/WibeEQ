@@ -4221,7 +4221,7 @@ dependencies = [
 
 [[package]]
 name = "wibeeq-apo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wibeeq-common",
@@ -4232,7 +4232,7 @@ dependencies = [
 
 [[package]]
 name = "wibeeq-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "wibeeq-dsp",
@@ -4240,7 +4240,7 @@ dependencies = [
 
 [[package]]
 name = "wibeeq-dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustfft",
  "serde",
@@ -4248,7 +4248,7 @@ dependencies = [
 
 [[package]]
 name = "wibeeq-install"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4261,7 +4261,7 @@ dependencies = [
 
 [[package]]
 name = "wibeeq-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "eframe",

@@ -626,8 +626,74 @@ fn usage() {
     );
 }
 
+fn interactive_menu() {
+    use std::io::Write;
+    loop {
+        println!();
+        println!("=== WibeEQ — системный эквалайзер ===");
+        println!(
+            "Состояние: {}",
+            if load_journal().is_some() {
+                "УСТАНОВЛЕН"
+            } else {
+                "не установлен"
+            }
+        );
+        println!("  [1] Установить на устройство по умолчанию");
+        println!("  [2] Удалить (полный откат)");
+        println!("  [3] Статус и список устройств");
+        println!("  [0] Выход");
+        print!("Выбор: ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_err() {
+            break;
+        }
+        match line.trim().to_ascii_lowercase().as_str() {
+            "1" => {
+                install("default", None, false, true, true);
+                prompt_reboot();
+            }
+            "2" => {
+                uninstall(false, true, true);
+                prompt_reboot();
+            }
+            "3" => {
+                status();
+                println!();
+                println!("Render-эндпоинты:");
+                print_endpoints();
+            }
+            "0" | "" => break,
+            _ => println!("Непонятный выбор, введите 0-3"),
+        }
+    }
+}
+
+fn prompt_reboot() {
+    println!();
+    println!("Для активации системного EQ нужна ПЕРЕЗАГРУЗКА Windows.");
+    if !confirm("Перезагрузить компьютер сейчас (через 15 секунд)?", false) {
+        println!("Перезагрузите вручную позже — до этого эквалайзер системно не активируется.");
+        return;
+    }
+    let st = std::process::Command::new("shutdown")
+        .args(["/r", "/t", "15", "/c", "WibeEQ: reboot to activate system EQ"])
+        .status();
+    match st {
+        Ok(s) if s.success() => {
+            println!("Перезагрузка через 15 секунд. Отменить: shutdown /a");
+        }
+        _ => eprintln!("не удалось запланировать перезагрузку — выполните её вручную"),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        interactive_menu();
+        return;
+    }
     let cmd = args.first().map(String::as_str).unwrap_or("help");
     let flag = |name: &str| args.iter().any(|a| a == name);
     let opt = |name: &str| -> Option<String> {

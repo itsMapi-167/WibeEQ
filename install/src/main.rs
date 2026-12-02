@@ -24,6 +24,31 @@ const APP_DIR_NAME: &str = "WibeEQ";
 const DLL_NAME: &str = "wibeeq_apo.dll";
 const JOURNAL_NAME: &str = "uninstall.json";
 
+/// Прежнее значение SFX-ключа: одиночная строка (REG_SZ) или список (REG_MULTI_SZ).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+enum FxValue {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl FxValue {
+    fn entries(&self) -> Vec<String> {
+        match self {
+            FxValue::One(s) => vec![s.clone()],
+            FxValue::Many(v) => v.clone(),
+        }
+    }
+}
+
+/// Читает значение FxProperties, поддерживая оба типа (REG_SZ и REG_MULTI_SZ).
+fn read_fx_value(key: &RegKey) -> Option<FxValue> {
+    if let Ok(v) = key.get_value::<Vec<String>, _>(SFX_PKEY_NAME) {
+        return Some(FxValue::Many(v));
+    }
+    key.get_value::<String, _>(SFX_PKEY_NAME).ok().map(FxValue::One)
+}
+
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
 struct FxBackup {
     /// Полный путь ключа FxProperties.
@@ -31,7 +56,7 @@ struct FxBackup {
     /// Ключ создан нами (тогда при откате удаляем целиком).
     key_created: bool,
     /// Прежнее значение SFX PKEY (None — значения не было).
-    old_value: Option<String>,
+    old_value: Option<FxValue>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -148,8 +173,9 @@ fn list_endpoints() -> io::Result<Vec<Endpoint>> {
             .unwrap_or_else(|_| "(имя недоступно)".into());
         let sfx = ep
             .open_subkey_with_flags("FxProperties", KEY_READ)
-            .and_then(|f| f.get_value::<String, _>(SFX_PKEY_NAME))
-            .ok();
+            .ok()
+            .and_then(|f| read_fx_value(&f))
+            .map(|v| v.entries().join(";"));
         out.push(Endpoint { guid, name, state, sfx });
     }
     out.sort_by(|a, b| a.state.cmp(&b.state).then(a.name.cmp(&b.name)));
@@ -394,13 +420,14 @@ fn install(endpoint_arg: &str, dll_arg: Option<&str>, dry_run: bool, yes: bool, 
             journal.apo_engine_key_created = disp == REG_CREATED_NEW_KEY;
             const IID_IAUDIO_PROCESSING_OBJECT: &str =
                 "{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}";
-            // APO_FLAG_DEFAULT = INPLACE|SPF_MATCH|FPS_MATCH|BYPASS = 14
+            // Flags=9 (INPLACE|BITSPERSAMPLE) — как у Waves MaxxAudio; это значение
+            // проверено живой загрузкой в audiodg на Win10.
             let r = ek
                 .set_value("FriendlyName", &"WibeEQ SFX")
                 .and(ek.set_value("Copyright", &"WibeEQ project"))
                 .and(ek.set_value("MajorVersion", &1u32))
                 .and(ek.set_value("MinorVersion", &0u32))
-                .and(ek.set_value("Flags", &14u32))
+                .and(ek.set_value("Flags", &9u32))
                 .and(ek.set_value("MinInputConnections", &1u32))
                 .and(ek.set_value("MaxInputConnections", &1u32))
                 .and(ek.set_value("MinOutputConnections", &1u32))
@@ -432,19 +459,36 @@ fn install(endpoint_arg: &str, dll_arg: Option<&str>, dry_run: bool, yes: bool, 
                 )),
             },
         };
-    // Если старое значение — наш же CLSID (переустановка), считаем что SFX не было,
-    // чтобы откат удалил значение, а не «восстановил» несуществующий CLSID.
-    let old = fx_key
-        .get_value::<String, _>(SFX_PKEY_NAME)
-        .ok()
-        .filter(|v| !v.eq_ignore_ascii_case(CLSID_STR));
-    if let Err(e) = fx_key.set_value(SFX_PKEY_NAME, &CLSID_STR) {
+    // Значение движок принимает только как REG_MULTI_SZ (список CLSID): одиночный
+    // REG_SZ с тем же CLSID audiodg молча игнорирует. Складываем наш CLSID к уже
+    // существующим (например, Waves), чтобы не ломать цепочку вендора.
+    let old = read_fx_value(&fx_key);
+    let mut list: Vec<String> = match &old {
+        Some(v) => v
+            .entries()
+            .into_iter()
+            .filter(|s| !s.eq_ignore_ascii_case(CLSID_STR))
+            .collect(),
+        None => Vec::new(),
+    };
+    let journal_old = if list.is_empty() {
+        None
+    } else {
+        match &old {
+            Some(FxValue::One(s)) if !s.eq_ignore_ascii_case(CLSID_STR) && list.len() == 1 => {
+                Some(FxValue::One(list[0].clone()))
+            }
+            _ => Some(FxValue::Many(list.clone())),
+        }
+    };
+    list.push(CLSID_STR.to_string());
+    if let Err(e) = fx_key.set_value(SFX_PKEY_NAME, &list) {
         fail(&format!("не удалось записать SFX CLSID в FxProperties: {e}"));
     }
     journal.fx = Some(FxBackup {
         key_path: fx_path,
         key_created,
-        old_value: old,
+        old_value: journal_old,
     });
 
     // 3b. audiodg — защищённый процесс (PPL) и не грузит неподписанную DLL.
@@ -517,7 +561,7 @@ fn uninstall(dry_run: bool, yes: bool, restart: bool) {
         println!(
             "  FxProperties: {}",
             match &fx.old_value {
-                Some(v) => format!("восстановить {v}"),
+                Some(v) => format!("восстановить {}", v.entries().join(";")),
                 None => "удалить значение SFX".into(),
             }
         );
@@ -540,7 +584,8 @@ fn uninstall(dry_run: bool, yes: bool, restart: bool) {
         match hklm.open_subkey_with_flags(&fx.key_path, KEY_READ | KEY_SET_VALUE) {
             Ok(key) => {
                 let r = match &fx.old_value {
-                    Some(v) => key.set_value(SFX_PKEY_NAME, v),
+                    Some(FxValue::One(v)) => key.set_value(SFX_PKEY_NAME, v),
+                    Some(FxValue::Many(v)) => key.set_value(SFX_PKEY_NAME, v),
                     None => key.delete_value(SFX_PKEY_NAME),
                 };
                 if let Err(e) = r {
@@ -668,7 +713,11 @@ fn status() {
     }
     println!("Конфиг: {}", wibeeq_common::config_path().display());
     if let Ok(eps) = list_endpoints() {
-        for e in eps.iter().filter(|e| e.sfx.as_deref() == Some(CLSID_STR)) {
+        for e in eps.iter().filter(|e| {
+            e.sfx
+                .as_deref()
+                .is_some_and(|s| s.split(';').any(|p| p.eq_ignore_ascii_case(CLSID_STR)))
+        }) {
             println!("Эндпоинт с WibeEQ SFX: {} ({})", e.name, e.guid);
         }
     }
@@ -815,7 +864,7 @@ mod tests {
             fx: Some(FxBackup {
                 key_path: "A\\B".into(),
                 key_created: false,
-                old_value: Some("{old-clsid}".into()),
+                old_value: Some(FxValue::One("{old-clsid}".into())),
             }),
             config_created: true,
             protected_dg_old: None,

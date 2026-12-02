@@ -8,8 +8,10 @@ pub const MAX_BANDS: usize = 32;
 
 /// CLSID WibeEQ SFX APO (должен совпадать с wibeeq_apo::CLSID_WIBEEQ_SFX).
 pub const CLSID_STR: &str = "{8B5A7C3D-2F6E-4A91-B0D4-6E2F8A5C1D77}";
-/// PKEY_FX_StreamEffectClsid в FxProperties эндпоинта.
-pub const SFX_PKEY_NAME: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
+/// PKEY_FX_EndpointEffectClsid (EFX) в FxProperties эндпоинта.
+/// Именно `,14` читает audiodg на Win10 для потокового/endpoint-прохода;
+/// проверено живым прогоном: при `,5` APO не загружался.
+pub const SFX_PKEY_NAME: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},14";
 /// Каталог FxProperties эндпоинта (относительно Render\<guid>).
 pub const RENDER_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";

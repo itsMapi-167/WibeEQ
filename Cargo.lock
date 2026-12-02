@@ -4261,6 +4261,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wibeeq-probe"
+version = "0.0.0"
+dependencies = [
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+]
+
+[[package]]
 name = "wibeeq-ui"
 version = "0.1.1"
 dependencies = [

@@ -1,0 +1,15 @@
+[package]
+name = "wibeeq-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }

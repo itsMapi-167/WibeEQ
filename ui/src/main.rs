@@ -656,7 +656,33 @@ impl eframe::App for WibeEqApp {
     }
 }
 
+/// Отчёты об ошибках GUI: паники и сбой запуска пишутся в
+/// %APPDATA%\WibeEQ\ui_error.log (окно без консоли их иначе не покажет).
+fn log_error_report(msg: &str) {
+    use std::io::Write;
+    let path = wibeeq_common::session_path().with_file_name("ui_error.log");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{unix}] {msg}");
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| log_error_report(&format!("PANIC {info}"))));
+}
+
 fn main() -> eframe::Result {
+    install_panic_hook();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     // The Vulkan loader on this machine hangs before the first present
     // (OBS hook layer); DX12 is reliable on Windows 10+.
@@ -670,12 +696,16 @@ fn main() -> eframe::Result {
             .with_title("WibeEQ"),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "WibeEQ",
         options,
         Box::new(|cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             Ok(Box::new(WibeEqApp::new(cc)))
         }),
-    )
+    );
+    if let Err(e) = &result {
+        log_error_report(&format!("не удалось запустить окно: {e}"));
+    }
+    result
 }

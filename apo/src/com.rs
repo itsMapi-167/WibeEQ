@@ -222,6 +222,31 @@ unsafe fn outer_vtable_of(obj: &WibeEqApo) -> (*const windows_core::IUnknown_Vtb
     (vt, outer)
 }
 
+/// Всегда пишет важные события (загрузка, инициализация, ошибки, паники) в
+/// %ProgramData%\WibeEQ\apo.log — в отличие от trace() не требует trace_on.
+/// При превышении 2 МБ старое содержимое уходит в apo.1.log (одно поколение).
+pub(crate) fn elog(msg: impl std::fmt::Display) {
+    use std::io::Write;
+    let base = wibeeq_common::config_path().with_file_name("apo.log");
+    if std::fs::metadata(&base)
+        .map(|m| m.len() > 2 * 1024 * 1024)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&base, wibeeq_common::config_path().with_file_name("apo.1.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&base)
+    {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{micros} pid={}] {msg}", std::process::id());
+    }
+}
+
 // Диагностическая трассировка. Включается наличием файла trace_on в каталоге config.
 pub(crate) fn trace(msg: impl std::fmt::Display) {
     use std::io::Write;
@@ -274,24 +299,12 @@ pub(crate) fn callers() -> String {
     s
 }
 
-fn install_panic_hook() {    use std::sync::Once;
+fn install_panic_hook() {
+    use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = wibeeq_common::config_path().with_file_name("trace_on");
-        if !dir.exists() {
-            return;
-        }
-        let path = wibeeq_common::config_path().with_file_name("trace.txt");
-        std::panic::set_hook(Box::new(move |info| {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                let micros = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_micros())
-                    .unwrap_or(0);
-                let _ = writeln!(f, "[{micros} pid={}] PANIC {info}", std::process::id());
-                let _ = f.flush();
-            }
+        std::panic::set_hook(Box::new(|info| {
+            elog(format_args!("PANIC {info}"));
         }));
     });
 }
@@ -537,13 +550,16 @@ unsafe extern "system" fn apo_get_registration_properties(
 unsafe extern "system" fn apo_initialize(this: *mut c_void, cb: u32, data: *const u8) -> HRESULT {
     trace(format_args!("Initialize called this={this:p} cb={cb} data={data:p}"));
     if data.is_null() && cb != 0 {
+        elog(format_args!("Initialize E_INVALIDARG: cb={cb}, data=null"));
         return E_INVALIDARG;
     }
     if !data.is_null() && cb == 0 {
+        elog("Initialize E_POINTER: cb=0, data!=null");
         return E_POINTER;
     }
     // Маркер загрузки: audiodg вызывает Initialize после успешного создания APO.
     write_load_marker();
+    elog(format_args!("Initialize ok this={this:p} cb={cb}"));
     let obj = unsafe { &*obj_from(this, OFF_APO) };
     unsafe {
         if (*obj.monitor.get()).is_none() {
@@ -666,17 +682,28 @@ unsafe extern "system" fn conf_lock_for_process(
 ) -> HRESULT {
     trace(format_args!("LockForProcess this={this:p} in={num_in} out={num_out}"));
     if num_in != 1 || num_out != 1 || inputs.is_null() {
+        elog(format_args!(
+            "LockForProcess E_INVALIDARG: in={num_in} out={num_out} inputs=null? {}",
+            inputs.is_null()
+        ));
         return E_INVALIDARG;
     }
     let desc = unsafe { &**inputs };
     let fmt = match desc.pFormat.as_ref().and_then(format_of) {
         Some(f) => f,
-        None => return E_INVALIDARG,
+        None => {
+            elog("LockForProcess E_INVALIDARG: формат входа не float32");
+            return E_INVALIDARG;
+        }
     };
     let obj = unsafe { &*obj_from(this, OFF_CONF) };
     let inner = obj.inner();
     inner.channels = fmt.0 as usize;
     inner.core.set_sample_rate(fmt.1 as f64);
+    elog(format_args!(
+        "LockForProcess ok ch={} rate={}",
+        fmt.0, fmt.1
+    ));
     S_OK
 }
 
@@ -751,7 +778,9 @@ unsafe extern "system" fn rt_process(
         pout.u32ValidFrameCount = pin.u32ValidFrameCount;
         pout.u32BufferFlags = pin.u32BufferFlags;
     }));
-    let _ = result;
+    if result.is_err() {
+        elog("PANIC перехвачен в APOProcess — кадр пропущен как passthrough");
+    }
 }
 
 unsafe extern "system" fn rt_calc_input_frames(_this: *mut c_void, output: u32) -> u32 {
@@ -853,6 +882,10 @@ impl IClassFactory_Impl for Factory_Impl {
             let hr = nd_query_interface(nd, riid, ppv);
             nd_release(nd);
             trace(format_args!("CreateInstance result hr=0x{:08X}", hr.0 as u32));
+            elog(format_args!(
+                "CreateInstance outer={outer_raw:p} aggregated={aggregated} hr=0x{:08X}",
+                hr.0 as u32
+            ));
             if hr == S_OK {
                 Ok(())
             } else {
@@ -879,6 +912,7 @@ unsafe extern "system" fn DllGetClassObject(
         *ppv = core::ptr::null_mut();
         install_panic_hook();
         write_marker("apo_classobject.txt", "");
+        elog("DLL загружена в хост-процесс (DllGetClassObject)");
         trace(format_args!("DllGetClassObject rclsid={:?} riid={:?}", *rclsid, *riid));
         if *rclsid != CLSID_WIBEEQ_SFX {
             return CLASS_E_CLASSNOTAVAILABLE;

@@ -318,7 +318,103 @@ fn dump_key(out: &mut String, hklm: &RegKey, path: &str) {
     }
 }
 
-fn diag() {
+fn audiodg_pid() -> Option<u32> {
+    let out = std::process::Command::new("tasklist")
+        .args(["/fi", "IMAGENAME eq audiodg.exe", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find(|l| l.to_ascii_lowercase().contains("audiodg"))?;
+    line.split(',')
+        .nth(1)?
+        .trim()
+        .trim_matches('"')
+        .parse()
+        .ok()
+}
+
+/// Уровень защиты процесса (PPL). 0 = не защищён; иначе DLL без подписи
+/// не загрузится. None = нет доступа (что само по себе намекает на PPL).
+fn protection_level(pid: u32) -> Option<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetProcessInformation, OpenProcess, PROCESS_PROTECTION_LEVEL_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, ProcessProtectionLevelInfo,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION { ProtectionLevel: windows::Win32::System::Threading::PROCESS_PROTECTION_LEVEL(0) };
+        let r = GetProcessInformation(
+            h,
+            ProcessProtectionLevelInfo,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<PROCESS_PROTECTION_LEVEL_INFORMATION>() as u32,
+        );
+        let _ = CloseHandle(h);
+        r.ok().map(|_| info.ProtectionLevel.0)
+    }
+}
+
+/// Последние события 1000/1001 журнала Application с участием audiodg
+/// (падения процесса / отчёты WER). Кодировка вывода cp866, но имена
+/// модулей и PID — ASCII, этого достаточно для разбора.
+fn crash_events(out: &mut String) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\nжурнал Windows (события о падении audiodg):");
+    let mut any = false;
+    let mut errors = Vec::new();
+    for q in ["*[System[(EventID=1000)]]", "*[System[(EventID=1001)]]"] {
+        let res = std::process::Command::new("wevtutil")
+            .args([
+                "qe",
+                "Application",
+                &format!("/q:{q}"),
+                "/c:10",
+                "/rd:true",
+                "/f:text",
+            ])
+            .output();
+        match res {
+            Ok(o) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                let mut cur = String::new();
+                for line in text.lines().chain(std::iter::once("")) {
+                    if line.trim().is_empty() {
+                        if cur.to_ascii_lowercase().contains("audiodg") {
+                            any = true;
+                            let snippet: String = cur.chars().take(900).collect();
+                            let _ = writeln!(out, "---\n{}", snippet.trim_end());
+                        }
+                        cur.clear();
+                    } else {
+                        cur.push_str(line);
+                        cur.push('\n');
+                    }
+                }
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if !any {
+        let _ = writeln!(
+            out,
+            "  событий о падении audiodg не найдено{}",
+            if errors.is_empty() {
+                String::new()
+            } else {
+                format!(" (ошибки чтения журнала: {})", errors.join("; "))
+            }
+        );
+    }
+}
+
+fn diag(trace: bool) {
     use std::fmt::Write as _;
     let mut out = String::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -349,6 +445,7 @@ fn diag() {
         hklm.open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", KEY_READ)
     {
         let get_s = |n: &str| os.get_value::<String, _>(n).unwrap_or_default();
+        let build_num: u32 = get_s("CurrentBuild").parse().unwrap_or(0);
         let _ = writeln!(
             out,
             "OS: {} {} (build {}.{})",
@@ -357,6 +454,22 @@ fn diag() {
             get_s("CurrentBuild"),
             os.get_value::<u32, _>("UBR").unwrap_or(0)
         );
+        if build_num >= 22000 {
+            let _ = writeln!(
+                out,
+                "  ВНИМАНИЕ: Windows 11. Если APO не грузится (нет apo_loaded.txt / apo.log при звуке),\n  \
+                 вероятная причина — защищённый audiodg: на части сборок Win11 флаг\n  \
+                 DisableProtectedAudioDG игнорируется, и неподписанная DLL не загружается."
+            );
+        }
+    }
+
+    if trace {
+        let flag = program_data().join("trace_on");
+        match std::fs::write(&flag, "diag: подробная трассировка APO -> trace.txt\n") {
+            Ok(()) => println!("Трассировка включена: {}\n", flag.display()),
+            Err(e) => eprintln!("не удалось включить трассировку: {e}\n"),
+        }
     }
 
     let _ = writeln!(out, "\nфайлы:");
@@ -364,6 +477,9 @@ fn diag() {
         wibeeq_common::config_path(),
         journal_path(),
         program_data().join("apo_loaded.txt"),
+        program_data().join("apo_create.txt"),
+        program_data().join("apo_classobject.txt"),
+        program_data().join("apo.log"),
         program_data().join("trace_on"),
         program_data().join("trace.txt"),
     ] {
@@ -372,6 +488,18 @@ fn diag() {
             Err(e) => format!("нет ({e})"),
         };
         let _ = writeln!(out, "  {}: {info}", p.display());
+    }
+    if program_data().join("apo_loaded.txt").exists() {
+        let _ = writeln!(
+            out,
+            "  => APO загружался в audiodg (маркер есть). Статус обработки — смотрите apo.log."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  => apo_loaded.txt нет: APO ни разу не загружался после установки.\n  \
+             Если apo.log тоже нет — DLL вообще не попадала в audiodg (PPL/подпись/маршрут)."
+        );
     }
 
     match load_journal() {
@@ -507,18 +635,52 @@ fn diag() {
             let _ = writeln!(out, "  tasklist: {e}");
         }
     }
+    match audiodg_pid() {
+        Some(pid) => match protection_level(pid) {
+            Some(level) => {
+                // PROCESS_PROTECTION_LEVEL: NONE=0xFFFFFFFE, SAME=0xFFFFFFFF,
+                // остальные значения — реальная PPL-защита.
+                let verdict = match level {
+                    0xFFFF_FFFE => " (не защищён — APO загрузится)",
+                    0xFFFF_FFFF => " (уровень SAME — защита не активна)",
+                    _ => " (ЗАЩИЩЁН PPL — неподписанная DLL не загрузится)",
+                };
+                let _ = writeln!(
+                    out,
+                    "  audiodg pid={pid}, protection level=0x{level:X}{verdict}"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "  audiodg pid={pid}, protection level: <нет доступа> — отказ чтения\n  \
+                     обычно означает, что защита PPL активна"
+                );
+            }
+        },
+        None => {
+            let _ = writeln!(
+                out,
+                "  audiodg: не запущен — защиты не проверить; включите любой звук и запустите diag снова"
+            );
+        }
+    }
 
-    if let Ok(t) = std::fs::read(program_data().join("trace.txt")) {
-        let text = String::from_utf8_lossy(&t);
-        let tail: String = text
-            .chars()
-            .rev()
-            .take(1500)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let _ = writeln!(out, "\ntrace.txt (хвост):\n{tail}");
+    crash_events(&mut out);
+
+    for (name, cap) in [("apo.log", 2000usize), ("trace.txt", 1500usize)] {
+        if let Ok(t) = std::fs::read(program_data().join(name)) {
+            let text = String::from_utf8_lossy(&t);
+            let tail: String = text
+                .chars()
+                .rev()
+                .take(cap)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            let _ = writeln!(out, "\n{name} (хвост):\n{tail}");
+        }
     }
 
     print!("{out}");
@@ -1063,12 +1225,13 @@ fn usage() {
          Использование:\n  \
          wibeeq-install list\n  \
          wibeeq-install status\n  \
-         wibeeq-install diag\n  \
+         wibeeq-install diag [--trace]\n  \
          wibeeq-install install --endpoint <GUID> [--dll <path>] [--dry-run] [--yes] [--restart-audio]\n  \
          wibeeq-install uninstall [--dry-run] [--yes] [--restart-audio]\n\n\
          Права: list/status/diag работают без администратора;\n\
          install/uninstall сами запрашивают повышение прав (UAC) — от него можно отказаться.\n\
-         diag сохраняет отчёт wibeeq_diag.txt рядом с exe."
+         diag сохраняет отчёт wibeeq_diag.txt рядом с exe;\n\
+         diag --trace дополнительно включает подробную трассировку APO (trace.txt)."
     );
 }
 
@@ -1139,7 +1302,7 @@ fn interactive_menu() {
                 println!("Render-эндпоинты:");
                 print_endpoints();
             }
-            "4" => diag(),
+            "4" => diag(false),
             "0" | "" => break,
             _ => println!("Непонятный выбор, введите 0-4"),
         }
@@ -1185,7 +1348,7 @@ fn main() {
             print_endpoints();
         }
         "status" => status(),
-        "diag" => diag(),
+        "diag" => diag(flag("--trace")),
         "install" => {
             let Some(ep) = opt("--endpoint") else {
                 eprintln!("Нужен --endpoint <GUID> (см. `wibeeq-install list`)");

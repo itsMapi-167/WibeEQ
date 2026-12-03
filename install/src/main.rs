@@ -2,9 +2,10 @@
 //!
 //! Команды:
 //!   list                     — показать render-эндпоинты
-//!   install --endpoint GUID  — установить APO (нужны права администратора)
-//!   uninstall                — полный откат по журналу
 //!   status                   — что установлено
+//!   diag                     — отчёт wibeeq_diag.txt (без админ-прав)
+//!   install --endpoint GUID  — установить APO (сам запросит UAC)
+//!   uninstall                — полный откат по журналу (сам запросит UAC)
 //!
 //! Безопасность: все изменения пишутся в журнал %ProgramData%\WibeEQ\uninstall.json,
 //! uninstall восстанавливает прежнее состояние (включая удалённые значения реестра).
@@ -196,6 +197,339 @@ fn print_endpoints() {
             }
         }
         Err(err) => eprintln!("Не удалось прочитать эндпоинты: {err}"),
+    }
+}
+
+// ---------- Повышение прав (UAC) ----------
+
+fn wstr(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn is_admin() -> bool {
+    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+}
+
+fn quote_arg(a: &str) -> String {
+    if !a.contains([' ', '\t', '"']) {
+        return a.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in a.chars() {
+        if c == '"' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
+/// Перезапускает себя с теми же аргументами через UAC ("runas").
+/// true = повышенный экземпляр запущен, родителю пора выходить.
+fn try_elevate(args: &[String]) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            eprintln!("не удалось определить путь exe: {e}");
+            return false;
+        }
+    };
+    let params = args.iter().map(|a| quote_arg(a)).collect::<Vec<_>>().join(" ");
+    let (verb, file, par) = (wstr("runas"), wstr(&exe), wstr(&params));
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::PCWSTR(verb.as_ptr()),
+            windows::core::PCWSTR(file.as_ptr()),
+            windows::core::PCWSTR(par.as_ptr()),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        eprintln!("повышение прав не выполнено (код {}).", rc.0 as isize);
+        eprintln!(
+            "Запустите wibeeq-install.exe правой кнопкой -> \"Запуск от имени администратора\"."
+        );
+        return false;
+    }
+    true
+}
+
+/// Даёт прочитать вывод повышенного экземпляра, запущенного в новом окне.
+fn pause() {
+    println!();
+    println!("Нажмите Enter, чтобы закрыть окно...");
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+}
+
+// ---------- Диагностика (работает без прав администратора) ----------
+
+/// winreg отдаёт сырые байты: строки — UTF-16LE, DWORD — 4 байта LE.
+fn fmt_reg_v(v: &winreg::RegValue) -> String {
+    use winreg::enums::{REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ};
+    match &v.vtype {
+        REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ => {
+            let units: Vec<u16> = v
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .replace('\0', "; ")
+        }
+        REG_DWORD if v.bytes.len() == 4 => {
+            u32::from_le_bytes([v.bytes[0], v.bytes[1], v.bytes[2], v.bytes[3]]).to_string()
+        }
+        t => format!("<{} байт, тип {:?}>", v.bytes.len(), t),
+    }
+}
+
+fn dump_key(out: &mut String, hklm: &RegKey, path: &str) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\n[{path}]");
+    match hklm.open_subkey_with_flags(path, KEY_READ) {
+        Ok(k) => {
+            let mut count = 0;
+            for item in k.enum_values() {
+                let Ok((name, v)) = item else { continue };
+                let name = if name.is_empty() {
+                    "(default)".to_string()
+                } else {
+                    name
+                };
+                let _ = writeln!(out, "  {name} = {}", fmt_reg_v(&v));
+                count += 1;
+            }
+            if count == 0 {
+                let _ = writeln!(out, "  (значений нет)");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  <нет доступа: {e}>");
+        }
+    }
+}
+
+fn diag() {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+
+    let _ = writeln!(out, "WibeEQ diag v{}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "exe: {}",
+        std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| format!("<{e}>"))
+    );
+    let _ = writeln!(
+        out,
+        "cwd: {}",
+        std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| format!("<{e}>"))
+    );
+    let _ = writeln!(out, "admin: {}", is_admin());
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = writeln!(out, "time(unix): {unix}");
+
+    if let Ok(os) =
+        hklm.open_subkey_with_flags(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", KEY_READ)
+    {
+        let get_s = |n: &str| os.get_value::<String, _>(n).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "OS: {} {} (build {}.{})",
+            get_s("ProductName"),
+            get_s("DisplayVersion"),
+            get_s("CurrentBuild"),
+            os.get_value::<u32, _>("UBR").unwrap_or(0)
+        );
+    }
+
+    let _ = writeln!(out, "\nфайлы:");
+    for p in [
+        wibeeq_common::config_path(),
+        journal_path(),
+        program_data().join("apo_loaded.txt"),
+        program_data().join("trace_on"),
+        program_data().join("trace.txt"),
+    ] {
+        let info = match std::fs::metadata(&p) {
+            Ok(m) => format!("{} байт", m.len()),
+            Err(e) => format!("нет ({e})"),
+        };
+        let _ = writeln!(out, "  {}: {info}", p.display());
+    }
+
+    match load_journal() {
+        Some(j) => {
+            let _ = writeln!(out, "\nжурнал: эндпоинт {} -> {}", j.endpoint, j.dll_path);
+            if let Some(fx) = &j.fx {
+                let _ = writeln!(
+                    out,
+                    "  fx: {} (ключ создан: {}, было: {:?})",
+                    fx.key_path, fx.key_created, fx.old_value
+                );
+            }
+            let _ = writeln!(out, "  protected_dg_old: {:?}", j.protected_dg_old);
+        }
+        None => {
+            let _ = writeln!(out, "\nжурнал: отсутствует");
+        }
+    }
+    let preset = wibeeq_common::load_preset();
+    let _ = writeln!(
+        out,
+        "конфиг: bypass={} preamp={} полос={}",
+        preset.bypass,
+        preset.preamp_db,
+        preset.bands.len()
+    );
+
+    dump_key(
+        &mut out,
+        &hklm,
+        &format!(r"SOFTWARE\Classes\CLSID\{CLSID_STR}\InprocServer32"),
+    );
+    dump_key(
+        &mut out,
+        &hklm,
+        &format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_STR}"),
+    );
+    dump_key(&mut out, &hklm, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Audio");
+
+    let eps = list_endpoints();
+    let _ = writeln!(out, "\nэндпоинты (render):");
+    match &eps {
+        Ok(list) => {
+            for e in list {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<10} {} SFX={}",
+                    e.guid,
+                    state_str(e.state),
+                    e.name,
+                    e.sfx.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  <ошибка: {e}>");
+        }
+    }
+    let default_ep = default_render_endpoint();
+    let _ = writeln!(
+        out,
+        "эндпоинт по умолчанию: {}",
+        default_ep.as_deref().unwrap_or("<не определён>")
+    );
+    if let Some(ep) = &default_ep {
+        dump_key(
+            &mut out,
+            &hklm,
+            &format!("{RENDER_KEY}\\{ep}\\FxProperties"),
+        );
+    }
+    if let Ok(list) = &eps {
+        for e in list.iter().filter(|e| {
+            e.sfx.is_some() && !default_ep.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&e.guid))
+        }) {
+            dump_key(
+                &mut out,
+                &hklm,
+                &format!("{RENDER_KEY}\\{}\\FxProperties", e.guid),
+            );
+        }
+    }
+
+    let _ = writeln!(out, "\nслужбы:");
+    match std::process::Command::new("sc")
+        .args(["query", "audiosrv"])
+        .output()
+    {
+        Ok(o) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            let mut found = false;
+            // sc.exe локализован (cp866), но код состояния — ASCII-токен:
+            // 1 STOPPED / 2 START_PENDING / 4 RUNNING / 3 STOP_PENDING.
+            for line in text.lines().filter(|l| {
+                let u = l.to_ascii_uppercase();
+                ["STOPPED", "STOP_PENDING", "START_PENDING", "RUNNING", "PAUSED"]
+                    .iter()
+                    .any(|w| u.contains(w))
+            }) {
+                let _ = writeln!(out, "  sc audiosrv: {}", line.trim());
+                found = true;
+            }
+            if !found {
+                let _ = writeln!(out, "  sc audiosrv: <пусто>");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  sc: {e}");
+        }
+    }
+    match std::process::Command::new("tasklist")
+        .args(["/fi", "IMAGENAME eq audiodg.exe", "/nh"])
+        .output()
+    {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let found = text
+                .lines()
+                .find(|l| l.to_ascii_lowercase().contains("audiodg"));
+            let _ = writeln!(
+                out,
+                "  audiodg: {}",
+                found
+                    .map(|l| l.trim())
+                    .unwrap_or("не запущен (он работает только пока играет звук)")
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(out, "  tasklist: {e}");
+        }
+    }
+
+    if let Ok(t) = std::fs::read(program_data().join("trace.txt")) {
+        let text = String::from_utf8_lossy(&t);
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let _ = writeln!(out, "\ntrace.txt (хвост):\n{tail}");
+    }
+
+    print!("{out}");
+
+    let file = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("wibeeq_diag.txt")))
+        .unwrap_or_else(|| PathBuf::from("wibeeq_diag.txt"));
+    match std::fs::write(&file, &out) {
+        Ok(()) => println!("\nОтчёт сохранён: {}", file.display()),
+        Err(e) => eprintln!("\nне удалось сохранить отчёт: {e}"),
     }
 }
 
@@ -728,10 +1062,13 @@ fn usage() {
         "WibeEQ installer\n\n\
          Использование:\n  \
          wibeeq-install list\n  \
+         wibeeq-install status\n  \
+         wibeeq-install diag\n  \
          wibeeq-install install --endpoint <GUID> [--dll <path>] [--dry-run] [--yes] [--restart-audio]\n  \
-         wibeeq-install uninstall [--dry-run] [--yes] [--restart-audio]\n  \
-         wibeeq-install status\n\n\
-         Права: install/uninstall требуют запуска от имени администратора."
+         wibeeq-install uninstall [--dry-run] [--yes] [--restart-audio]\n\n\
+         Права: list/status/diag работают без администратора;\n\
+         install/uninstall сами запрашивают повышение прав (UAC) — от него можно отказаться.\n\
+         diag сохраняет отчёт wibeeq_diag.txt рядом с exe."
     );
 }
 
@@ -751,6 +1088,7 @@ fn interactive_menu() {
         println!("  [1] Установить на устройство по умолчанию");
         println!("  [2] Удалить (полный откат)");
         println!("  [3] Статус и список устройств");
+        println!("  [4] Диагностика (wibeeq_diag.txt)");
         println!("  [0] Выход");
         print!("Выбор: ");
         let _ = std::io::stdout().flush();
@@ -760,10 +1098,38 @@ fn interactive_menu() {
         }
         match line.trim().to_ascii_lowercase().as_str() {
             "1" => {
+                if !is_admin() {
+                    let elevated = try_elevate(&[
+                        "install".into(),
+                        "--endpoint".into(),
+                        "default".into(),
+                        "--yes".into(),
+                        "--restart-audio".into(),
+                        "--reboot-prompt".into(),
+                    ]);
+                    if elevated {
+                        println!("UAC: подтвердите запрос — установка продолжится в новом окне.");
+                        break;
+                    }
+                    continue;
+                }
                 install("default", None, false, true, true);
                 prompt_reboot();
             }
             "2" => {
+                if !is_admin() {
+                    let elevated = try_elevate(&[
+                        "uninstall".into(),
+                        "--yes".into(),
+                        "--restart-audio".into(),
+                        "--reboot-prompt".into(),
+                    ]);
+                    if elevated {
+                        println!("UAC: подтвердите запрос — удаление продолжится в новом окне.");
+                        break;
+                    }
+                    continue;
+                }
                 uninstall(false, true, true);
                 prompt_reboot();
             }
@@ -773,8 +1139,9 @@ fn interactive_menu() {
                 println!("Render-эндпоинты:");
                 print_endpoints();
             }
+            "4" => diag(),
             "0" | "" => break,
-            _ => println!("Непонятный выбор, введите 0-3"),
+            _ => println!("Непонятный выбор, введите 0-4"),
         }
     }
 }
@@ -818,20 +1185,45 @@ fn main() {
             print_endpoints();
         }
         "status" => status(),
+        "diag" => diag(),
         "install" => {
             let Some(ep) = opt("--endpoint") else {
                 eprintln!("Нужен --endpoint <GUID> (см. `wibeeq-install list`)");
                 std::process::exit(2);
             };
+            let dry = flag("--dry-run");
+            if !dry && !is_admin() {
+                if try_elevate(&args) {
+                    println!("UAC: подтвердите запрос — установка продолжится в новом окне.");
+                }
+                return;
+            }
             install(
                 &ep,
                 opt("--dll").as_deref(),
-                flag("--dry-run"),
+                dry,
                 flag("--yes"),
                 flag("--restart-audio"),
             );
+            if !dry && flag("--reboot-prompt") {
+                prompt_reboot();
+                pause();
+            }
         }
-        "uninstall" => uninstall(flag("--dry-run"), flag("--yes"), flag("--restart-audio")),
+        "uninstall" => {
+            let dry = flag("--dry-run");
+            if !dry && !is_admin() {
+                if try_elevate(&args) {
+                    println!("UAC: подтвердите запрос — удаление продолжится в новом окне.");
+                }
+                return;
+            }
+            uninstall(dry, flag("--yes"), flag("--restart-audio"));
+            if !dry && flag("--reboot-prompt") {
+                prompt_reboot();
+                pause();
+            }
+        }
         _ => {
             usage();
             println!();

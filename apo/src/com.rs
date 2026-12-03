@@ -240,20 +240,20 @@ pub(crate) fn trace(msg: impl std::fmt::Display) {
                 .ok(),
         )
     });
-    if let Ok(mut g) = m.lock() {
-        if let Some(f) = g.as_mut() {
-            let micros = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros())
-                .unwrap_or(0);
-            let _ = writeln!(
-                f,
-                "[{micros} pid={} {:?}] {msg}",
-                std::process::id(),
-                std::thread::current().id()
-            );
-            let _ = f.flush();
-        }
+    if let Ok(mut g) = m.lock()
+        && let Some(f) = g.as_mut()
+    {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_micros())
+            .unwrap_or(0);
+        let _ = writeln!(
+            f,
+            "[{micros} pid={} {:?}] {msg}",
+            std::process::id(),
+            std::thread::current().id()
+        );
+        let _ = f.flush();
     }
 }
 
